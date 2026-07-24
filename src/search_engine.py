@@ -1,4 +1,5 @@
 import json
+import time
 import numpy as np
 from pathlib import Path
 from sentence_transformers import SentenceTransformer
@@ -90,6 +91,42 @@ def lookup_patent(doc_number: str, patents: list[dict]) -> dict | None:
     return None
 
 
+def get_filtered_indices(
+    index: dict,
+    patents: list[dict],
+    classification_prefix: str = None,
+    keyword: str = None,
+) -> np.ndarray:
+    """Return claim indices whose parent patent passes all active filters.
+
+    Filters at the patent level first (cheap), then maps to claim indices.
+    classification_prefix — patent's classification must start with this string.
+    keyword              — patent's title or abstract must contain this string (case-insensitive).
+    """
+    if not classification_prefix and not keyword:
+        return np.arange(len(index["claims"]))
+
+    kw = keyword.lower() if keyword else None
+    matching_docs: set[str] = set()
+    for patent in patents:
+        if classification_prefix and not patent.get("classification", "").startswith(classification_prefix):
+            continue
+        if kw:
+            in_title = kw in patent.get("title", "").lower()
+            in_abstract = kw in str(patent.get("abstract", "")).lower()
+            if not in_title and not in_abstract:
+                continue
+        matching_docs.add(patent["doc_number"])
+
+    return np.array([i for i, c in enumerate(index["claims"]) if c["doc_number"] in matching_docs])
+
+
+def exact_title_lookup(title: str, patents: list[dict]) -> list[dict]:
+    """Return all patents whose title matches exactly (case-insensitive)."""
+    t = title.lower()
+    return [p for p in patents if p.get("title", "").lower() == t]
+
+
 def _rank_by_embedding(
     q_emb: np.ndarray,
     index: dict,
@@ -130,31 +167,88 @@ def search(
     model: SentenceTransformer,
     patents: list[dict],
     top_n: int = 5,
+    classification_prefix: str = None,
+    keyword: str = None,
+    exact_title: str = None,
 ) -> list[dict] | dict:
-    """Route query: patent ID lookup if 11-digit number, else semantic search.
+    """Route query: exact_title → title lookup, patent ID → ID lookup, else semantic search.
+
+    Hybrid filters (classification_prefix, keyword) are applied before similarity ranking,
+    so scoring only runs over the matching subset — more efficient at scale.
 
     Returns:
-      list[dict]                                       — semantic search results
-      {"type": "patent_found", "patent": ..., "similar": [...]}  — patent ID hit
-      {"type": "not_found", "id": ...}                           — unknown patent ID
+      list[dict]                                                   — semantic results
+      {"type": "patent_found", "patent": ..., "similar": [...]}   — patent ID hit
+      {"type": "not_found", "id": ...}                            — unknown patent ID
+      {"type": "exact_title", "title": ..., "matches": [...]}     — exact title results
     """
+    if exact_title:
+        return {"type": "exact_title", "title": exact_title,
+                "matches": exact_title_lookup(exact_title, patents)}
+
     if is_patent_id(query):
         patent = lookup_patent(query, patents)
         if patent is None:
             return {"type": "not_found", "id": query}
-        # Average all this patent's claim embeddings, re-normalise, search excluding self
         idxs = [i for i, c in enumerate(index["claims"]) if c["doc_number"] == query]
         avg_emb = index["embeddings"][idxs].mean(axis=0)
         avg_emb /= np.linalg.norm(avg_emb)
         similar = _rank_by_embedding(avg_emb, index, top_n=top_n, exclude_doc=query)
         return {"type": "patent_found", "patent": patent, "similar": similar}
 
+    candidates = get_filtered_indices(index, patents, classification_prefix, keyword)
     q_emb = model.encode([query], normalize_embeddings=True)[0]
-    return _rank_by_embedding(q_emb, index, top_n=top_n)
+    return _rank_by_embedding(q_emb, index, top_n=top_n, candidate_indices=candidates)
 
 
-def print_results(query: str, results) -> None:
+def benchmark_filter(
+    query: str,
+    index: dict,
+    model: SentenceTransformer,
+    patents: list[dict],
+    classification_prefix: str,
+    top_n: int = 5,
+    reps: int = 100,
+) -> None:
+    """Time the same query with and without a classification_prefix filter (averaged over reps)."""
+    q_emb = model.encode([query], normalize_embeddings=True)[0]
+    _rank_by_embedding(q_emb, index, top_n=1)  # warm up
+
+    # Without filter — rank all claims
+    t0 = time.perf_counter()
+    for _ in range(reps):
+        r_all = _rank_by_embedding(q_emb, index, top_n=top_n)
+    t_all = (time.perf_counter() - t0) / reps
+
+    # With filter — build candidate set once, then rank the subset
+    candidates = get_filtered_indices(index, patents, classification_prefix=classification_prefix)
+    t0 = time.perf_counter()
+    for _ in range(reps):
+        r_filt = _rank_by_embedding(q_emb, index, top_n=top_n, candidate_indices=candidates)
+    t_filt = (time.perf_counter() - t0) / reps
+
+    speedup = t_all / t_filt if t_filt > 0 else float("inf")
+    n_all = len(index["claims"])
+    n_filt = len(candidates)
+
     bar = "=" * 72
+    print(f"\n{bar}")
+    print(f"  Benchmark: '{query}'")
+    print(f"  Filter applied: classification_prefix='{classification_prefix}'  (avg over {reps} runs)")
+    print(bar)
+    print(f"  Without filter : {n_all:>6,} candidates  {t_all * 1000:.3f} ms/query")
+    print(f"  With filter    : {n_filt:>6,} candidates  {t_filt * 1000:.3f} ms/query")
+    print(f"  Candidate reduction : {100 * (1 - n_filt / n_all):.1f}%   Speedup: {speedup:.1f}x")
+    print(f"\n  Note: at this dataset size (~10K claims) the numpy matmul is already")
+    print(f"  near-instantaneous; the real benefit emerges at 10M+ claims where")
+    print(f"  filtering avoids loading and scoring millions of irrelevant embeddings.")
+    print(f"\n  Top-1 without filter : score={r_all[0]['score']:.4f}  [{r_all[0]['classification']}]  {r_all[0]['title'][:50]}")
+    print(f"  Top-1 with filter    : score={r_filt[0]['score']:.4f}  [{r_filt[0]['classification']}]  {r_filt[0]['title'][:50]}")
+
+
+def print_results(query: str, results, label: str = None) -> None:
+    bar = "=" * 72
+    header = f"  {label}" if label else f"  Query: {query}"
 
     if isinstance(results, dict) and results["type"] == "not_found":
         print(f"\n{bar}")
@@ -186,9 +280,25 @@ def print_results(query: str, results) -> None:
             print(f"      Claim : {snippet}")
         return
 
-    # Semantic search list
+    if isinstance(results, dict) and results["type"] == "exact_title":
+        print(f"\n{bar}")
+        print(f"  Exact title lookup: \"{results['title']}\"")
+        print(bar)
+        matches = results["matches"]
+        if not matches:
+            print(f"\n  No patents found with that exact title.")
+        else:
+            print(f"\n  Found {len(matches)} patent(s):")
+            for p in matches:
+                print(f"\n    Doc #          : {p['doc_number']}")
+                print(f"    Classification : {p['classification']}")
+                abstract = str(p.get("abstract", ""))
+                print(f"    Abstract       : {abstract[:200]}{'...' if len(abstract) > 200 else ''}")
+        return
+
+    # Semantic / hybrid search results (list)
     print(f"\n{bar}")
-    print(f"  Query: {query}")
+    print(header)
     print(bar)
     for r in results:
         snippet = r["claim_text"]
@@ -219,12 +329,49 @@ if __name__ == "__main__":
     print(f"\nIndex ready — {len(index['claims']):,} claim embeddings, "
           f"shape {index['embeddings'].shape}.")
 
-    # Demo 1: pure semantic search
+    # ── Demo 1: pure semantic search ─────────────────────────────────────────
     q = "method for repairing a damaged vehicle wheel spindle"
     print_results(q, search(q, index, model, patents, top_n=5))
 
-    # Demo 2: patent ID lookup — found
+    # ── Demo 2: patent ID lookup — found ─────────────────────────────────────
     print_results("20240075768", search("20240075768", index, model, patents, top_n=5))
 
-    # Demo 3: patent ID lookup — not found
+    # ── Demo 3: patent ID lookup — not found ─────────────────────────────────
     print_results("99999999999", search("99999999999", index, model, patents, top_n=5))
+
+    # ── Demo 4: hybrid — classification_prefix filter ────────────────────────
+    q4 = "hub assembly with tapered roller bearings and axle shaft"
+    candidates4 = get_filtered_indices(index, patents, classification_prefix="B60B")
+    print(f"\n  [hybrid] classification_prefix='B60B': {len(candidates4):,} / "
+          f"{len(index['claims']):,} claims in candidate set")
+    print_results(
+        q4,
+        search(q4, index, model, patents, top_n=5, classification_prefix="B60B"),
+        label=f"[hybrid] classification_prefix='B60B'  |  query: {q4}",
+    )
+
+    # ── Demo 5a: hybrid — keyword filter ─────────────────────────────────────
+    q5 = "braking force distribution and wheel locking prevention"
+    candidates5 = get_filtered_indices(index, patents, keyword="brake")
+    print(f"\n  [hybrid] keyword='brake': {len(candidates5):,} / "
+          f"{len(index['claims']):,} claims in candidate set")
+    print_results(
+        q5,
+        search(q5, index, model, patents, top_n=5, keyword="brake"),
+        label=f"[hybrid] keyword='brake'  |  query: {q5}",
+    )
+
+    # ── Demo 5b: exact title lookup ───────────────────────────────────────────
+    print_results(
+        "SPINDLE REPAIR APPARATUS AND METHOD",
+        search("", index, model, patents, exact_title="SPINDLE REPAIR APPARATUS AND METHOD"),
+    )
+
+    # ── Demo 6: benchmark ────────────────────────────────────────────────────
+    benchmark_filter(
+        "wheel hub bearing assembly with axle shaft",
+        index, model, patents,
+        classification_prefix="B60B",
+        top_n=5,
+        reps=100,
+    )
