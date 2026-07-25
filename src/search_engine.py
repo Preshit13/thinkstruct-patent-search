@@ -127,6 +127,17 @@ def exact_title_lookup(title: str, patents: list[dict]) -> list[dict]:
     return [p for p in patents if p.get("title", "").lower() == t]
 
 
+def patent_matches_filters(patent: dict, classification_prefix: str = None, keyword: str = None) -> bool:
+    """True if patent passes all active filters — identical logic to get_filtered_indices."""
+    if classification_prefix and not patent.get("classification", "").startswith(classification_prefix):
+        return False
+    if keyword:
+        kw = keyword.lower()
+        if kw not in patent.get("title", "").lower() and kw not in str(patent.get("abstract", "")).lower():
+            return False
+    return True
+
+
 def _rank_by_embedding(
     q_emb: np.ndarray,
     index: dict,
@@ -183,22 +194,53 @@ def search(
       {"type": "exact_title", "title": ..., "matches": [...]}     — exact title results
     """
     if exact_title:
-        return {"type": "exact_title", "title": exact_title,
-                "matches": exact_title_lookup(exact_title, patents)}
+        matches = exact_title_lookup(exact_title, patents)
+        if matches and (classification_prefix or keyword):
+            passing = [p for p in matches if patent_matches_filters(p, classification_prefix, keyword)]
+            filtered_out = [p for p in matches if not patent_matches_filters(p, classification_prefix, keyword)]
+            if filtered_out and not passing:
+                return {
+                    "type": "exact_title_filtered_out",
+                    "title": exact_title,
+                    "patents": filtered_out,
+                    "classification_prefix": classification_prefix,
+                    "keyword": keyword,
+                }
+            matches = passing
+        return {"type": "exact_title", "title": exact_title, "matches": matches}
 
     if is_patent_id(query):
         patent = lookup_patent(query, patents)
         if patent is None:
             return {"type": "not_found", "id": query}
+        if (classification_prefix or keyword) and not patent_matches_filters(patent, classification_prefix, keyword):
+            return {
+                "type": "patent_filtered_out",
+                "id": query,
+                "patent": patent,
+                "classification_prefix": classification_prefix,
+                "keyword": keyword,
+            }
+        candidates = get_filtered_indices(index, patents, classification_prefix, keyword)
         idxs = [i for i, c in enumerate(index["claims"]) if c["doc_number"] == query]
         avg_emb = index["embeddings"][idxs].mean(axis=0)
         avg_emb /= np.linalg.norm(avg_emb)
-        similar = _rank_by_embedding(avg_emb, index, top_n=top_n, exclude_doc=query)
+        similar = _rank_by_embedding(avg_emb, index, top_n=top_n, candidate_indices=candidates, exclude_doc=query)
         return {"type": "patent_found", "patent": patent, "similar": similar}
 
     candidates = get_filtered_indices(index, patents, classification_prefix, keyword)
     q_emb = model.encode([query], normalize_embeddings=True)[0]
-    return _rank_by_embedding(q_emb, index, top_n=top_n, candidate_indices=candidates)
+
+    if not (classification_prefix or keyword):
+        return _rank_by_embedding(q_emb, index, top_n=top_n, candidate_indices=candidates)
+
+    n_filtered = len(candidates)
+    if n_filtered <= 200:
+        ranked = _rank_by_embedding(q_emb, index, top_n=n_filtered, candidate_indices=candidates)
+        return {"type": "filtered_results", "results": ranked, "show_all": True, "total_filtered": n_filtered}
+    else:
+        ranked = _rank_by_embedding(q_emb, index, top_n=top_n, candidate_indices=candidates)
+        return {"type": "filtered_results", "results": ranked, "show_all": False, "total_filtered": n_filtered, "top_n": top_n}
 
 
 def benchmark_filter(
