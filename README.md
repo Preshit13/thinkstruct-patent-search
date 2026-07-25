@@ -48,7 +48,9 @@ Filtered searches use a threshold-aware display strategy rather than always appl
 - **Filter produces > 200 matches:** fall back to the Results dropdown cap with a message: *"N claims match your filter; showing top {cap} by relevance. Narrow your filter for a complete view."*
 - **No filter active:** respects the Results dropdown as normal.
 
-### Interface
+### Part 2 Enhancement: Interfaces and Users
+
+This section fulfills the core Part 2 requirement: a graphical interface for interacting with the search engine. The optional stretch features (session/search history support and concurrent multi-user simulation) were consciously not implemented to keep scope focused on search quality and correctness rather than infrastructure concerns.
 
 The web interface is built with **Streamlit** (`streamlit run src/app.py`). Thinkstruct's production stack uses Flask; Streamlit was a deliberate scope trade-off for a take-home artifact: it delivers a clean, interactive UI in a fraction of the implementation time, keeping the engineering effort focused on the search logic rather than boilerplate routes and templates.
 
